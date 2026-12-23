@@ -31,6 +31,8 @@ static gboolean
 mousepad_document_scroll_event (GtkWidget *widget,
                                 GdkEventScroll *event);
 static void
+mousepad_document_schedule_scroll_fix (MousepadDocument *document);
+static void
 mousepad_document_notify_cursor_position (MousepadDocument *document);
 static void
 mousepad_document_encoding_changed (MousepadFile *file,
@@ -101,6 +103,9 @@ struct _MousepadDocumentPrivate
   gint prev_search_state;
   guint search_id;
   gint cur_match;
+
+  /* idle source checking for an unpainted area below the text */
+  guint scroll_fix_id;
 };
 
 
@@ -286,6 +291,29 @@ mousepad_document_init (MousepadDocument *document)
   gtk_container_add (GTK_CONTAINER (document), GTK_WIDGET (document->textview));
   gtk_widget_show (GTK_WIDGET (document->textview));
 
+  /* work around GtkTextView leaving the view scrolled past the end of the text (blank/black
+   * area below the last line or right of the longest line), see mousepad_document_fix_scroll() */
+  g_signal_connect_swapped (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (document)),
+                            "changed", G_CALLBACK (mousepad_document_schedule_scroll_fix), document);
+  g_signal_connect_swapped (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (document)),
+                            "value-changed", G_CALLBACK (mousepad_document_schedule_scroll_fix),
+                            document);
+  g_signal_connect_swapped (gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (document)),
+                            "changed", G_CALLBACK (mousepad_document_schedule_scroll_fix), document);
+  g_signal_connect_swapped (gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (document)),
+                            "value-changed", G_CALLBACK (mousepad_document_schedule_scroll_fix),
+                            document);
+  /* also redraw right away on every scroll, instead of letting GTK reuse the previously painted
+   * pixels, which may contain a leftover line of the current line highlight */
+  g_signal_connect_swapped (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (document)),
+                            "value-changed", G_CALLBACK (gtk_widget_queue_draw),
+                            document->textview);
+  g_signal_connect_data (document, "size-allocate",
+                         G_CALLBACK (mousepad_document_schedule_scroll_fix), document, NULL,
+                         G_CONNECT_AFTER | G_CONNECT_SWAPPED);
+  g_signal_connect_swapped (document, "map",
+                            G_CALLBACK (mousepad_document_schedule_scroll_fix), document);
+
   /* also allow dropping of uris and tabs in the textview */
   target_list = gtk_drag_dest_get_target_list (GTK_WIDGET (document->textview));
   gtk_target_list_add_table (target_list, drop_targets, G_N_ELEMENTS (drop_targets));
@@ -317,6 +345,8 @@ mousepad_document_finalize (GObject *object)
   MousepadDocument *document = MOUSEPAD_DOCUMENT (object);
 
   /* cleanup */
+  if (document->priv->scroll_fix_id != 0)
+    g_source_remove (document->priv->scroll_fix_id);
   g_free (document->priv->utf8_filename);
   g_free (document->priv->utf8_basename);
 
@@ -333,6 +363,82 @@ mousepad_document_finalize (GObject *object)
     }
 
   G_OBJECT_CLASS (mousepad_document_parent_class)->finalize (object);
+}
+
+
+
+static gboolean
+mousepad_document_fix_scroll (gpointer data)
+{
+  MousepadDocument *document = data;
+  GtkTextView *view = GTK_TEXT_VIEW (document->textview);
+  GtkAdjustment *adj;
+  GdkRectangle visible;
+  GtkTextIter end;
+  gint y, height, content;
+  gboolean fixed = FALSE;
+
+  document->priv->scroll_fix_id = 0;
+
+  if (!gtk_widget_get_mapped (GTK_WIDGET (view)))
+    return G_SOURCE_REMOVE;
+
+  /* we run with a low priority, once GtkTextView has validated the height of the lines: repaint
+   * the whole view one last time, so that nothing painted earlier with estimated line positions
+   * (like a 1px line of the current line highlight) is left behind */
+  gtk_widget_queue_draw (GTK_WIDGET (view));
+
+  gtk_text_view_get_visible_rect (view, &visible);
+  if (visible.width <= 0 || visible.height <= 0)
+    return G_SOURCE_REMOVE;
+
+  /* vertical: the view is legitimately never scrolled further than the end of the text, so if
+   * more than one line of unpainted area is visible below the last line, the offset is stale.
+   * The real height of the text comes from the layout rather than from the adjustment. */
+  gtk_text_buffer_get_end_iter (document->buffer, &end);
+  gtk_text_view_get_line_yrange (view, &end, &y, &height);
+  content = y + height;
+  if (visible.y > 0 && height > 0 && visible.y + visible.height - content > height)
+    {
+      adj = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (document));
+      gtk_adjustment_configure (adj, MAX (0, content - visible.height), 0,
+                                MAX (content, visible.height),
+                                gtk_adjustment_get_step_increment (adj),
+                                gtk_adjustment_get_page_increment (adj), visible.height);
+      fixed = TRUE;
+    }
+
+  /* horizontal: same thing, with the width of the longest line, which GtkTextView stores as
+   * the upper bound of the horizontal adjustment */
+  adj = gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (document));
+  content = (gint) gtk_adjustment_get_upper (adj);
+  if (visible.x > 0 && visible.x + visible.width - content > 8)
+    {
+      gtk_adjustment_configure (adj, MAX (0, content - visible.width), 0,
+                                MAX (content, visible.width),
+                                gtk_adjustment_get_step_increment (adj),
+                                gtk_adjustment_get_page_increment (adj), visible.width);
+      fixed = TRUE;
+    }
+
+  if (fixed)
+    {
+      gtk_widget_queue_resize (GTK_WIDGET (view));
+      gtk_widget_queue_draw (GTK_WIDGET (view));
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
+
+
+static void
+mousepad_document_schedule_scroll_fix (MousepadDocument *document)
+{
+  /* run with a low priority, once GtkTextView has finished validating its layout */
+  if (document->priv->scroll_fix_id == 0)
+    document->priv->scroll_fix_id =
+      g_idle_add_full (G_PRIORITY_LOW, mousepad_document_fix_scroll, document, NULL);
 }
 
 
@@ -378,6 +484,16 @@ mousepad_document_notify_cursor_position (MousepadDocument *document)
     {
       document->priv->cur_match = 0;
       g_object_notify (G_OBJECT (document->priv->search_context), "occurrences-count");
+    }
+
+  /* GtkTextView only invalidates the area around the cursor when it moves, while the current
+   * line highlight drawn by GtkSourceView can be taller than that: a 1px line of the old
+   * highlight could stay behind, and even get copied around when scrolling. Redraw the whole
+   * view to get rid of it. */
+  if (document->textview != NULL)
+    {
+      gtk_widget_queue_draw (GTK_WIDGET (document->textview));
+      mousepad_document_schedule_scroll_fix (document);
     }
 
   /* emit the signal */
